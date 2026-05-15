@@ -15,3 +15,16 @@ sipguard-cli whitelist add <your-voip-provider-ip>
 systemctl start sipguard
 sipguard-cli status
 Key features built in: progressive banning (repeat offenders get 2×, 4×, 8× longer bans), permanent blacklisting, auto-expiry so bans lift without manual work, log rotation, and state persistence so blocks survive daemon restarts. The sipguard-cli tool gives you full control from the command line.
+
+
+# 1. Upload sipguard.tar.gz to your server, then:
+tar -xzf sipguard.tar.gz && cd sipguard
+bash install.sh
+
+# 2. Whitelist your internal phones and trunks BEFORE starting
+sipguard-cli whitelist add 192.168.1.0/24    # your LAN
+sipguard-cli whitelist add <your-voip-provider-ip>
+
+# 3. Start it
+systemctl start sipguard
+sipguard-cli status
