@@ -1,0 +1,18 @@
+# SIPGuard Whitelist — /etc/sipguard/whitelist.txt
+# One IP address or CIDR range per line.
+# Lines starting with # are comments.
+# These IPs will NEVER be blocked regardless of failure count.
+#
+# ── Your office / site networks ──────────────────────────────────────────────
+# 192.168.1.0/24       # Main office LAN
+# 10.10.0.0/16         # Remote branch VPN
+#
+# ── Known SIP trunks (your VoIP provider's IPs) ──────────────────────────────
+# 203.0.113.10         # VoIP provider primary
+# 203.0.113.11         # VoIP provider secondary
+#
+# ── Individual phones / softphones at fixed IPs ──────────────────────────────
+# 198.51.100.5         # CEO's home IP
+#
+# Always include your loopback and server itself:
+127.0.0.1

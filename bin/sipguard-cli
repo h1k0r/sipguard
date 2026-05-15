@@ -1,0 +1,325 @@
+#!/usr/bin/env python3
+"""
+sipguard-cli  — management shell for the SIPGuard daemon
+Usage: sipguard-cli <command> [args]
+"""
+
+import sys
+import json
+import argparse
+import subprocess
+from datetime import datetime
+from pathlib import Path
+
+STATUS_FILE    = Path("/var/run/sipguard.status")
+WHITELIST_FILE = Path("/etc/sipguard/whitelist.txt")
+BLACKLIST_FILE = Path("/etc/sipguard/blacklist.txt")
+BLOCK_LOG      = Path("/var/log/sipguard/blocked.log")
+CHAIN          = "SIPGUARD"
+
+# ─── Terminal colours ────────────────────────────────────────────────────────
+RED    = "\033[91m"
+GREEN  = "\033[92m"
+YELLOW = "\033[93m"
+CYAN   = "\033[96m"
+BOLD   = "\033[1m"
+RESET  = "\033[0m"
+
+def _c(color, text): return f"{color}{text}{RESET}"
+
+# ─── Helpers ─────────────────────────────────────────────────────────────────
+
+def read_status() -> dict:
+    if not STATUS_FILE.exists():
+        print(_c(RED, "SIPGuard daemon is not running (status file not found)."))
+        sys.exit(1)
+    return json.loads(STATUS_FILE.read_text())
+
+
+def _fmt_dt(iso: str | None) -> str:
+    if not iso:
+        return "permanent"
+    try:
+        dt = datetime.fromisoformat(iso)
+        remaining = (dt - datetime.utcnow()).total_seconds()
+        if remaining <= 0:
+            return "expiring soon"
+        h, m = divmod(int(remaining) // 60, 60)
+        s     = int(remaining) % 60
+        if h:
+            return f"{h}h {m}m remaining"
+        elif m:
+            return f"{m}m {s}s remaining"
+        else:
+            return f"{s}s remaining"
+    except Exception:
+        return iso
+
+
+def _read_list(path: Path) -> list[str]:
+    if not path.exists():
+        return []
+    return [l.strip() for l in path.read_text().splitlines()
+            if l.strip() and not l.startswith("#")]
+
+
+def _write_list(path: Path, entries: list[str]):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        "# SIPGuard list — one IP or CIDR per line\n" +
+        "\n".join(sorted(set(entries))) + "\n"
+    )
+
+
+def _run(cmd):
+    return subprocess.run(cmd, capture_output=True, text=True)
+
+
+# ─── Sub-commands ─────────────────────────────────────────────────────────────
+
+def cmd_status(_args):
+    """Show daemon status and currently blocked IPs."""
+    s = read_status()
+    print()
+    print(_c(BOLD, "╔══════════════════════════════════════════╗"))
+    print(_c(BOLD, "║          SIPGuard  Status                ║"))
+    print(_c(BOLD, "╚══════════════════════════════════════════╝"))
+    print(f"  Uptime since : {s.get('uptime_since','?')}")
+    print(f"  Blocked IPs  : {_c(RED,   s['blocked_count'])}")
+    print(f"  Whitelist    : {_c(GREEN, s['whitelist_count'])} entries")
+    print(f"  Blacklist    : {_c(YELLOW,s['blacklist_count'])} entries")
+    print()
+
+    if not s["blocked_ips"]:
+        print("  " + _c(GREEN, "No IPs currently blocked."))
+    else:
+        print(f"  {'IP':<20} {'Bans':>4}  {'Failures':>8}  {'Reason':<25} Unblock")
+        print("  " + "─" * 75)
+        for ip, d in sorted(s["blocked_ips"].items()):
+            unblock = _fmt_dt(d["unblock_at"])
+            print(
+                f"  {_c(RED, ip):<29} {d['ban_count']:>4}  "
+                f"{d.get('failures',0):>8}  "
+                f"{d['reason']:<25} {unblock}"
+            )
+    print()
+    if s.get("top_attackers"):
+        print(_c(BOLD, "  Top lifetime attackers:"))
+        for ip, count in s["top_attackers"][:5]:
+            bar = "█" * min(count // 10, 30)
+            print(f"    {ip:<20} {count:>6}  {_c(YELLOW, bar)}")
+    print()
+
+
+def cmd_unblock(args):
+    """Manually unblock an IP."""
+    ip = args.ip
+    r = _run(["iptables", "-D", CHAIN, "-s", ip, "-j", "DROP"])
+    if r.returncode == 0 or "No chain" in r.stderr:
+        print(_c(GREEN, f"✓ Unblocked {ip}"))
+    else:
+        # try firewalld
+        _run(["firewall-cmd", "--remove-rich-rule",
+              f'rule family="ipv4" source address="{ip}" drop'])
+        print(_c(GREEN, f"✓ Attempted unblock {ip} via firewalld"))
+
+
+def cmd_block(args):
+    """Manually block an IP immediately."""
+    ip = args.ip
+    dur = args.duration or "3600"
+    r = _run(["iptables", "-I", CHAIN, "-s", ip, "-j", "DROP"])
+    if r.returncode == 0:
+        print(_c(RED, f"✓ Blocked {ip}"))
+        if args.permanent or dur == "0":
+            _list_add(BLACKLIST_FILE, ip)
+            print(f"  Added to permanent blacklist.")
+    else:
+        print(_c(RED, f"Error: {r.stderr}"))
+
+
+def cmd_whitelist(args):
+    """Add or remove IPs from the whitelist."""
+    entries = _read_list(WHITELIST_FILE)
+    ip = args.ip
+
+    if args.action == "add":
+        if ip in entries:
+            print(f"{ip} already in whitelist.")
+        else:
+            entries.append(ip)
+            _write_list(WHITELIST_FILE, entries)
+            print(_c(GREEN, f"✓ Added {ip} to whitelist"))
+            print("  Reload the daemon: systemctl reload sipguard")
+
+    elif args.action == "remove":
+        if ip not in entries:
+            print(f"{ip} not in whitelist.")
+        else:
+            entries.remove(ip)
+            _write_list(WHITELIST_FILE, entries)
+            print(_c(YELLOW, f"✓ Removed {ip} from whitelist"))
+
+    elif args.action == "list":
+        if not entries:
+            print("Whitelist is empty.")
+        else:
+            print(_c(BOLD, "Whitelist:"))
+            for e in entries:
+                print(f"  {_c(GREEN, e)}")
+
+
+def cmd_blacklist(args):
+    """Add or remove IPs from the permanent blacklist."""
+    entries = _read_list(BLACKLIST_FILE)
+    ip = args.ip if hasattr(args, "ip") else None
+
+    if args.action == "add" and ip:
+        entries.append(ip)
+        _write_list(BLACKLIST_FILE, entries)
+        _run(["iptables", "-I", CHAIN, "-s", ip, "-j", "DROP"])
+        print(_c(RED, f"✓ Permanently blacklisted {ip} (iptables rule added)"))
+
+    elif args.action == "remove" and ip:
+        if ip in entries:
+            entries.remove(ip)
+            _write_list(BLACKLIST_FILE, entries)
+        _run(["iptables", "-D", CHAIN, "-s", ip, "-j", "DROP"])
+        print(_c(YELLOW, f"✓ Removed {ip} from blacklist"))
+
+    elif args.action == "list":
+        if not entries:
+            print("Blacklist is empty.")
+        else:
+            print(_c(BOLD, "Permanent blacklist:"))
+            for e in entries:
+                print(f"  {_c(RED, e)}")
+
+
+def _list_add(path, ip):
+    entries = _read_list(path)
+    if ip not in entries:
+        entries.append(ip)
+        _write_list(path, entries)
+
+
+def cmd_flush(args):
+    """Flush all current blocks (emergency use)."""
+    confirm = input(_c(YELLOW, "Flush ALL blocks? This unblocks every IP. [yes/N] "))
+    if confirm.lower() != "yes":
+        print("Aborted.")
+        return
+    r = _run(["iptables", "-F", CHAIN])
+    if r.returncode == 0:
+        print(_c(GREEN, f"✓ All blocks flushed from chain {CHAIN}"))
+    else:
+        print(_c(RED, f"Error: {r.stderr}"))
+
+
+def cmd_log(args):
+    """Tail the block log."""
+    n = args.lines or 20
+    if not BLOCK_LOG.exists():
+        print("Block log not found.")
+        return
+    lines = BLOCK_LOG.read_text().splitlines()
+    for line in lines[-n:]:
+        if "BLOCKED" in line:
+            print(_c(RED, line))
+        elif "UNBLOCKED" in line:
+            print(_c(GREEN, line))
+        else:
+            print(line)
+
+
+def cmd_report(args):
+    """Print attack summary report."""
+    s = read_status()
+    print()
+    print(_c(BOLD, "══ SIPGuard Attack Report ══"))
+    print(f"Generated: {datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S')} UTC")
+    print()
+    total = sum(v for _, v in s.get("top_attackers", []))
+    print(f"Total recorded failures : {total}")
+    print(f"Currently blocked IPs   : {s['blocked_count']}")
+    print()
+    print(_c(BOLD, "Top attackers (all time):"))
+    print(f"  {'Rank':<6} {'IP':<20} {'Failures':>10}")
+    print("  " + "─" * 40)
+    for i, (ip, count) in enumerate(s.get("top_attackers", []), 1):
+        blocked = ip in s.get("blocked_ips", {})
+        tag = _c(RED, " [BLOCKED]") if blocked else ""
+        print(f"  {i:<6} {ip:<20} {count:>10}{tag}")
+    print()
+
+
+# ─── Argparse setup ──────────────────────────────────────────────────────────
+
+def main():
+    parser = argparse.ArgumentParser(
+        prog="sipguard-cli",
+        description="SIPGuard management CLI",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Commands:
+  status                    Show daemon status and blocked IPs
+  block   <ip> [-p]        Block an IP manually (-p = permanent)
+  unblock <ip>             Unblock an IP
+  whitelist add|remove|list <ip>
+  blacklist add|remove|list [<ip>]
+  flush                    Flush all blocks (emergency)
+  log [-n LINES]           Tail the block log
+  report                   Print attack summary
+        """
+    )
+    sub = parser.add_subparsers(dest="cmd")
+
+    sub.add_parser("status")
+
+    p_block = sub.add_parser("block")
+    p_block.add_argument("ip")
+    p_block.add_argument("-d", "--duration", default="3600",
+                         help="ban duration seconds (0=permanent)")
+    p_block.add_argument("-p", "--permanent", action="store_true")
+
+    p_unblock = sub.add_parser("unblock")
+    p_unblock.add_argument("ip")
+
+    p_wl = sub.add_parser("whitelist")
+    p_wl.add_argument("action", choices=["add","remove","list"])
+    p_wl.add_argument("ip", nargs="?")
+
+    p_bl = sub.add_parser("blacklist")
+    p_bl.add_argument("action", choices=["add","remove","list"])
+    p_bl.add_argument("ip", nargs="?")
+
+    sub.add_parser("flush")
+
+    p_log = sub.add_parser("log")
+    p_log.add_argument("-n", "--lines", type=int, default=20)
+
+    sub.add_parser("report")
+
+    args = parser.parse_args()
+
+    dispatch = {
+        "status"   : cmd_status,
+        "block"    : cmd_block,
+        "unblock"  : cmd_unblock,
+        "whitelist": cmd_whitelist,
+        "blacklist": cmd_blacklist,
+        "flush"    : cmd_flush,
+        "log"      : cmd_log,
+        "report"   : cmd_report,
+    }
+
+    if not args.cmd:
+        cmd_status(args)
+    elif args.cmd in dispatch:
+        dispatch[args.cmd](args)
+    else:
+        parser.print_help()
+
+
+if __name__ == "__main__":
+    main()

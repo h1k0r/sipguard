@@ -1,0 +1,518 @@
+#!/usr/bin/env python3
+"""
+SIPGuard - Enterprise SIP Brute-Force Protection Daemon
+CentOS 7/8/9 | Asterisk 13+
+Monitors Asterisk logs in real-time and auto-blocks attacking IPs via iptables
+without affecting legitimate registered users.
+"""
+
+import os
+import re
+import sys
+import time
+import json
+import signal
+import logging
+import argparse
+import ipaddress
+import subprocess
+import threading
+from datetime import datetime, timedelta
+from collections import defaultdict
+from pathlib import Path
+
+# ─── Paths ──────────────────────────────────────────────────────────────────
+BASE_DIR      = Path("/etc/sipguard")
+CONFIG_FILE   = BASE_DIR / "sipguard.conf"
+WHITELIST_FILE= BASE_DIR / "whitelist.txt"
+BLACKLIST_FILE= BASE_DIR / "blacklist.txt"
+STATE_FILE    = BASE_DIR / "state.json"
+LOG_FILE      = Path("/var/log/sipguard/sipguard.log")
+BLOCK_LOG     = Path("/var/log/sipguard/blocked.log")
+PID_FILE      = Path("/var/run/sipguard.pid")
+ASTERISK_LOG  = Path("/var/log/asterisk/messages")
+STATUS_SOCKET = Path("/var/run/sipguard.status")
+
+# ─── Default config ──────────────────────────────────────────────────────────
+DEFAULT_CONFIG = {
+    "max_failures"        : 10,       # failures before block
+    "detection_window"    : 30,       # seconds to count failures
+    "ban_duration"        : 3600,     # seconds to keep IP blocked (0 = permanent)
+    "progressive_ban"     : True,     # double ban time on repeat offenders
+    "max_ban_duration"    : 86400,    # 24h cap on progressive bans
+    "chain_name"          : "SIPGUARD",
+    "asterisk_log"        : str(ASTERISK_LOG),
+    "whitelist_file"      : str(WHITELIST_FILE),
+    "blacklist_file"      : str(BLACKLIST_FILE),
+    "log_level"           : "INFO",
+    "alert_email"         : "",       # blank = no email
+    "alert_threshold"     : 3,        # blocks before emailing
+    "use_firewalld"       : False,    # set True if using firewalld instead of iptables
+    "sip_ports"           : [5060, 5061, 4569],
+    "scan_interval"       : 0.5,      # log polling interval seconds
+    "ignore_private_ips"  : True,     # never block RFC-1918 addresses
+}
+
+# ─── Log patterns to detect attacks ─────────────────────────────────────────
+PATTERNS = [
+    # Wrong password / auth failure on REGISTER
+    re.compile(
+        r"NOTICE.*handle_request_register.*Registration from .* failed for "
+        r"'(?P<ip>\d+\.\d+\.\d+\.\d+):\d+' - Wrong password"
+    ),
+    # Wrong password on INVITE
+    re.compile(
+        r"NOTICE.*handle_request_invite.*Failed to authenticate.*"
+        r"<sip:\S+@(?P<ip>\d+\.\d+\.\d+\.\d+)>"
+    ),
+    # Generic auth failure
+    re.compile(
+        r"NOTICE.*"
+        r"(?:Registration|authentication).*failed.*"
+        r"'(?P<ip>\d+\.\d+\.\d+\.\d+):\d+'"
+    ),
+    # Peer without mailbox / subscribe flood
+    re.compile(
+        r"NOTICE.*handle_request_subscribe.*Received SIP subscribe.*"
+        r"'(?P<ip>\d+\.\d+\.\d+\.\d+):\d+'"
+    ),
+]
+
+# ─── Private / loopback ranges ───────────────────────────────────────────────
+PRIVATE_RANGES = [
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("127.0.0.0/8"),
+]
+
+# ─── Globals ─────────────────────────────────────────────────────────────────
+config    = dict(DEFAULT_CONFIG)
+whitelist = set()
+blacklist = set()
+# ip → list of failure timestamps
+failure_map   = defaultdict(list)
+# ip → {"blocked_at", "unblock_at", "ban_count", "reason"}
+blocked_ips   = {}
+# ip → total lifetime failure count
+ip_stats      = defaultdict(int)
+lock          = threading.Lock()
+running       = True
+
+logger    = logging.getLogger("sipguard")
+block_log = logging.getLogger("sipguard.blocked")
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# Config / state helpers
+# ════════════════════════════════════════════════════════════════════════════
+
+def load_config():
+    global config
+    if CONFIG_FILE.exists():
+        try:
+            import configparser
+            cp = configparser.ConfigParser()
+            cp.read(CONFIG_FILE)
+            if "sipguard" in cp:
+                s = cp["sipguard"]
+                for k, v in DEFAULT_CONFIG.items():
+                    if k in s:
+                        if isinstance(v, bool):
+                            config[k] = s.getboolean(k)
+                        elif isinstance(v, int):
+                            config[k] = s.getint(k)
+                        elif isinstance(v, float):
+                            config[k] = s.getfloat(k)
+                        elif isinstance(v, list):
+                            config[k] = [int(x.strip()) for x in s[k].split(",")]
+                        else:
+                            config[k] = s[k]
+        except Exception as e:
+            logger.warning(f"Config parse error: {e}, using defaults")
+
+
+def load_lists():
+    global whitelist, blacklist
+    wf = Path(config["whitelist_file"])
+    bf = Path(config["blacklist_file"])
+    if wf.exists():
+        whitelist = {l.strip() for l in wf.read_text().splitlines()
+                     if l.strip() and not l.startswith("#")}
+    if bf.exists():
+        blacklist = {l.strip() for l in bf.read_text().splitlines()
+                     if l.strip() and not l.startswith("#")}
+
+
+def save_state():
+    try:
+        state = {
+            "blocked_ips": {ip: {k: v.isoformat() if isinstance(v, datetime) else v
+                                 for k, v in data.items()}
+                            for ip, data in blocked_ips.items()},
+            "ip_stats": dict(ip_stats),
+        }
+        STATE_FILE.write_text(json.dumps(state, indent=2))
+    except Exception as e:
+        logger.warning(f"State save error: {e}")
+
+
+def load_state():
+    if not STATE_FILE.exists():
+        return
+    try:
+        state = json.loads(STATE_FILE.read_text())
+        for ip, data in state.get("blocked_ips", {}).items():
+            d = dict(data)
+            for k in ("blocked_at", "unblock_at"):
+                if k in d and d[k]:
+                    d[k] = datetime.fromisoformat(d[k])
+            blocked_ips[ip] = d
+        for ip, count in state.get("ip_stats", {}).items():
+            ip_stats[ip] = count
+    except Exception as e:
+        logger.warning(f"State load error: {e}")
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# IP helpers
+# ════════════════════════════════════════════════════════════════════════════
+
+def is_private(ip: str) -> bool:
+    try:
+        addr = ipaddress.ip_address(ip)
+        return any(addr in net for net in PRIVATE_RANGES)
+    except ValueError:
+        return False
+
+
+def is_whitelisted(ip: str) -> bool:
+    if ip in whitelist:
+        return True
+    try:
+        addr = ipaddress.ip_address(ip)
+        for entry in whitelist:
+            try:
+                if addr in ipaddress.ip_network(entry, strict=False):
+                    return True
+            except ValueError:
+                pass
+    except ValueError:
+        pass
+    return False
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# iptables / firewalld helpers
+# ════════════════════════════════════════════════════════════════════════════
+
+def run_cmd(cmd: list, check=False) -> tuple[int, str, str]:
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+        return r.returncode, r.stdout, r.stderr
+    except subprocess.TimeoutExpired:
+        return 1, "", "timeout"
+    except Exception as e:
+        return 1, "", str(e)
+
+
+def ensure_chain():
+    chain = config["chain_name"]
+    rc, _, _ = run_cmd(["iptables", "-N", chain])
+    # Link chain into INPUT if not already there
+    rc, out, _ = run_cmd(["iptables", "-C", "INPUT", "-j", chain])
+    if rc != 0:
+        run_cmd(["iptables", "-I", "INPUT", "-j", chain])
+    logger.debug(f"iptables chain {chain} ready")
+
+
+def block_ip(ip: str):
+    chain = config["chain_name"]
+    if config["use_firewalld"]:
+        run_cmd(["firewall-cmd", "--add-rich-rule",
+                 f'rule family="ipv4" source address="{ip}" drop'])
+    else:
+        rc, _, _ = run_cmd(
+            ["iptables", "-C", chain, "-s", ip, "-j", "DROP"]
+        )
+        if rc != 0:   # not already blocked
+            run_cmd(["iptables", "-A", chain, "-s", ip, "-j", "DROP"])
+
+
+def unblock_ip(ip: str):
+    chain = config["chain_name"]
+    if config["use_firewalld"]:
+        run_cmd(["firewall-cmd", "--remove-rich-rule",
+                 f'rule family="ipv4" source address="{ip}" drop'])
+    else:
+        run_cmd(["iptables", "-D", chain, "-s", ip, "-j", "DROP"])
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# Core detection & blocking logic
+# ════════════════════════════════════════════════════════════════════════════
+
+def record_failure(ip: str, reason: str):
+    """Record one failed attempt and trigger block if threshold exceeded."""
+    with lock:
+        if config["ignore_private_ips"] and is_private(ip):
+            return
+        if is_whitelisted(ip):
+            logger.debug(f"Ignoring whitelisted IP {ip}")
+            return
+        if ip in blocked_ips:
+            return   # already blocked, ignore noise
+
+        now = datetime.utcnow()
+        window = config["detection_window"]
+        cutoff = now - timedelta(seconds=window)
+
+        # Prune old timestamps
+        failure_map[ip] = [t for t in failure_map[ip] if t > cutoff]
+        failure_map[ip].append(now)
+        ip_stats[ip] += 1
+
+        count = len(failure_map[ip])
+        threshold = config["max_failures"]
+
+        logger.debug(f"{ip}: {count}/{threshold} failures in {window}s ({reason})")
+
+        if count >= threshold:
+            _do_block(ip, reason, now)
+
+
+def _do_block(ip: str, reason: str, now: datetime):
+    """Apply block — call inside lock."""
+    ban_count  = blocked_ips.get(ip, {}).get("ban_count", 0) + 1
+    duration   = config["ban_duration"]
+
+    if config["progressive_ban"] and ban_count > 1:
+        duration = min(duration * (2 ** (ban_count - 1)),
+                       config["max_ban_duration"])
+
+    unblock_at = (now + timedelta(seconds=duration)) if duration > 0 else None
+
+    blocked_ips[ip] = {
+        "blocked_at": now,
+        "unblock_at": unblock_at,
+        "ban_count" : ban_count,
+        "reason"    : reason,
+        "failures"  : len(failure_map[ip]),
+    }
+
+    block_ip(ip)
+    failure_map.pop(ip, None)
+
+    dur_str = _fmt_duration(duration) if duration > 0 else "permanent"
+    msg = (f"BLOCKED {ip} | reason={reason} | ban_count={ban_count} "
+           f"| duration={dur_str} | total_failures={ip_stats[ip]}")
+    logger.warning(msg)
+    block_log.info(msg)
+
+    # Instant-block entries from the blacklist permanently
+    if ip in blacklist:
+        blocked_ips[ip]["unblock_at"] = None
+
+    save_state()
+
+
+def _fmt_duration(secs: int) -> str:
+    if secs < 60:
+        return f"{secs}s"
+    elif secs < 3600:
+        return f"{secs//60}m"
+    elif secs < 86400:
+        return f"{secs//3600}h"
+    else:
+        return f"{secs//86400}d"
+
+
+def unblock_expired():
+    """Background thread: lift blocks whose ban_duration has passed."""
+    while running:
+        now = datetime.utcnow()
+        to_unblock = []
+        with lock:
+            for ip, data in blocked_ips.items():
+                if data["unblock_at"] and now >= data["unblock_at"]:
+                    to_unblock.append(ip)
+            for ip in to_unblock:
+                del blocked_ips[ip]
+                failure_map.pop(ip, None)
+
+        for ip in to_unblock:
+            unblock_ip(ip)
+            logger.info(f"UNBLOCKED {ip} (ban expired)")
+            block_log.info(f"UNBLOCKED {ip} (ban expired)")
+
+        # Apply permanent blocks for blacklist IPs not yet blocked
+        with lock:
+            for ip in blacklist:
+                if ip not in blocked_ips:
+                    _do_block(ip, "blacklist", now)
+
+        time.sleep(10)
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# Log tail
+# ════════════════════════════════════════════════════════════════════════════
+
+def tail_log(path: Path):
+    """Tail Asterisk log file, yielding new lines."""
+    with open(path, "r", encoding="utf-8", errors="replace") as f:
+        f.seek(0, 2)   # jump to end
+        while running:
+            line = f.readline()
+            if line:
+                yield line
+            else:
+                time.sleep(config["scan_interval"])
+                # Handle log rotation
+                try:
+                    if f.tell() > os.path.getsize(path):
+                        f.seek(0)
+                except OSError:
+                    time.sleep(1)
+
+
+def monitor_log():
+    ast_log = Path(config["asterisk_log"])
+    logger.info(f"Monitoring {ast_log}")
+    while running:
+        try:
+            for line in tail_log(ast_log):
+                for pat in PATTERNS:
+                    m = pat.search(line)
+                    if m:
+                        ip = m.group("ip")
+                        record_failure(ip, "SIP auth failure")
+                        break
+        except FileNotFoundError:
+            logger.warning(f"Log file not found: {ast_log}, retrying in 10s")
+            time.sleep(10)
+        except Exception as e:
+            logger.error(f"Log monitor error: {e}")
+            time.sleep(5)
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# Status socket (for sipguard-cli to read)
+# ════════════════════════════════════════════════════════════════════════════
+
+def write_status():
+    while running:
+        try:
+            with lock:
+                data = {
+                    "blocked_count"  : len(blocked_ips),
+                    "whitelist_count": len(whitelist),
+                    "blacklist_count": len(blacklist),
+                    "blocked_ips"    : {
+                        ip: {
+                            "blocked_at": d["blocked_at"].isoformat(),
+                            "unblock_at": d["unblock_at"].isoformat() if d["unblock_at"] else None,
+                            "ban_count" : d["ban_count"],
+                            "reason"    : d["reason"],
+                            "failures"  : d.get("failures", 0),
+                        }
+                        for ip, d in blocked_ips.items()
+                    },
+                    "top_attackers"  : sorted(
+                        ip_stats.items(), key=lambda x: x[1], reverse=True
+                    )[:10],
+                    "uptime_since"   : _startup_time,
+                }
+            STATUS_SOCKET.write_text(json.dumps(data, indent=2))
+        except Exception:
+            pass
+        time.sleep(5)
+
+
+_startup_time = datetime.utcnow().isoformat()
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# Startup / shutdown
+# ════════════════════════════════════════════════════════════════════════════
+
+def setup_logging():
+    LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
+    level = getattr(logging, config.get("log_level", "INFO").upper(), logging.INFO)
+    fmt   = "%(asctime)s [%(levelname)s] %(message)s"
+    logging.basicConfig(
+        level=level,
+        format=fmt,
+        handlers=[
+            logging.FileHandler(LOG_FILE),
+            logging.StreamHandler(sys.stdout),
+        ]
+    )
+    bh = logging.FileHandler(BLOCK_LOG)
+    bh.setFormatter(logging.Formatter(fmt))
+    block_log.addHandler(bh)
+    block_log.setLevel(logging.INFO)
+
+
+def signal_handler(sig, frame):
+    global running
+    logger.info("Shutting down SIPGuard...")
+    running = False
+    save_state()
+    PID_FILE.unlink(missing_ok=True)
+    sys.exit(0)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="SIPGuard daemon")
+    parser.add_argument("--config", default=str(CONFIG_FILE))
+    parser.add_argument("--debug", action="store_true")
+    args = parser.parse_args()
+
+    load_config()
+    if args.debug:
+        config["log_level"] = "DEBUG"
+    setup_logging()
+
+    logger.info("=" * 60)
+    logger.info("SIPGuard starting up")
+    logger.info(f"  Threshold : {config['max_failures']} failures / {config['detection_window']}s")
+    logger.info(f"  Ban time  : {_fmt_duration(config['ban_duration'])}")
+    logger.info(f"  Progressive: {config['progressive_ban']}")
+    logger.info("=" * 60)
+
+    # Write PID
+    PID_FILE.write_text(str(os.getpid()))
+
+    # Signal handlers
+    signal.signal(signal.SIGTERM, signal_handler)
+    signal.signal(signal.SIGINT,  signal_handler)
+
+    # Prepare iptables
+    ensure_chain()
+
+    # Load lists and saved state
+    load_lists()
+    load_state()
+
+    # Re-apply saved blocks
+    with lock:
+        now = datetime.utcnow()
+        expired = [ip for ip, d in blocked_ips.items()
+                   if d["unblock_at"] and d["unblock_at"] < now]
+        for ip in expired:
+            del blocked_ips[ip]
+        for ip in blocked_ips:
+            block_ip(ip)
+            logger.info(f"Re-applied block for {ip} (from saved state)")
+
+    # Start background threads
+    threading.Thread(target=unblock_expired, daemon=True, name="expiry").start()
+    threading.Thread(target=write_status,    daemon=True, name="status").start()
+
+    # Main log monitor (blocking)
+    monitor_log()
+
+
+if __name__ == "__main__":
+    main()

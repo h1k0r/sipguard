@@ -1,0 +1,27 @@
+[Unit]
+Description=SIPGuard - SIP Brute Force Protection
+Documentation=https://github.com/yourorg/sipguard
+After=network.target asterisk.service
+Wants=asterisk.service
+
+[Service]
+Type=simple
+User=root
+ExecStart=/usr/local/bin/sipguard
+ExecReload=/bin/kill -HUP $MAINPID
+PIDFile=/var/run/sipguard.pid
+Restart=on-failure
+RestartSec=5s
+
+# Logging
+StandardOutput=null
+StandardError=journal
+
+# Security hardening
+PrivateTmp=true
+ProtectSystem=false
+NoNewPrivileges=false
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
+
+[Install]
+WantedBy=multi-user.target
